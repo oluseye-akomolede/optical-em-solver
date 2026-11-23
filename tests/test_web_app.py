@@ -10,10 +10,12 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import sys
 import types
 import uuid
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -806,8 +808,10 @@ def test_the_gpu_manifest_names_the_a4000_node_and_a_backend_the_solver_accepts(
         "mse_backend", reason="needs the solver image's scipy (not in the web image)")
 
     spec = _gpu_manifest()["spec"]["template"]["spec"]
-    # gpu-node-a's A4000s belong to the hcm team (owner, 2026-10-16): pin our node.
-    assert spec["nodeSelector"] == {"kubernetes.io/hostname": "gpu-node-b",
+    # gpu-node-b's A4000s went to ComfyUI (control-operator, 2026-11-18), so
+    # the product moved to gpu-node-a. This supersedes the owner's
+    # 2026-10-16 pin to worker2; scheduling onto worker2 now means Pending.
+    assert spec["nodeSelector"] == {"kubernetes.io/hostname": "gpu-node-a",
                                     "nvidia.com/gpu.product": "NVIDIA-RTX-A4000"}
     env = {e["name"]: e["value"]
            for e in spec["containers"][0]["env"]}
@@ -905,3 +909,64 @@ def test_a_gpu_job_uses_the_gpu_image_and_a_cpu_job_uses_the_cpu_image():
                               gpu=False)["spec"]["template"]["spec"]["containers"][0]
     assert gpu_c["image"] == "gpu-img"
     assert cpu_c["image"] == "cpu-img"
+
+
+def test_the_gpu_node_comes_from_the_environment_not_a_hardcoded_constant():
+    """MSE_GPU_NODE decides the node, through the caller app.py uses.
+
+    Driven through ``K8sJobLauncher.manifest`` -- not ``build_job_manifest``
+    alone -- because the reading is what this pins. A launcher that accepted
+    the variable and then ignored it would pass a manifest-only test while
+    every upload still landed on a node whose cards were reallocated, and the
+    symptom would be a Pending pod that looks like a capacity problem.
+    """
+    import sys, pathlib
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "web"))
+    import jobs
+
+    def node_for(env_value):
+        launcher = jobs.K8sJobLauncher(namespace="ns", image="cpu-img",
+                                       pull_secret="sec", dry_run=True,
+                                       gpu_image="gpu-img")
+        with mock.patch.dict(os.environ, {"MSE_GPU_NODE": env_value}):
+            spec = launcher.manifest("j", "mm", 1.0, 20,
+                                     gpu=True)["spec"]["template"]["spec"]
+        return spec["nodeSelector"]["kubernetes.io/hostname"]
+
+    # The default: the variable is unset in the Deployment until someone sets it.
+    assert node_for("gpu-node-a") == "gpu-node-a"
+    # An operator override reaches the manifest, so a further reallocation is a
+    # Deployment change rather than a rebuild.
+    assert node_for("cluster-node") == "cluster-node"
+    # The product selector travels with the node either way: moving the card is
+    # not a licence to schedule onto whatever GPU happens to be there.
+    launcher = jobs.K8sJobLauncher(namespace="ns", image="cpu-img",
+                                   pull_secret="sec", dry_run=True,
+                                   gpu_image="gpu-img")
+    with mock.patch.dict(os.environ, {"MSE_GPU_NODE": "cluster-node"}):
+        selector = launcher.manifest("j", "mm", 1.0, 20,
+                                     gpu=True)["spec"]["template"]["spec"]["nodeSelector"]
+    assert selector["nvidia.com/gpu.product"] == "NVIDIA-RTX-A4000"
+
+
+def test_an_unset_or_blank_gpu_node_falls_back_to_worker1():
+    """A blank value must not pin every GPU pod to a nameless node.
+
+    An empty ``MSE_GPU_NODE`` would otherwise put ``""`` in the selector, and
+    the resulting pod sits Pending on a node name that matches nothing --
+    indistinguishable from the capacity problem this change exists to fix.
+    """
+    import sys, pathlib
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "web"))
+    import jobs
+
+    launcher = jobs.K8sJobLauncher(namespace="ns", image="cpu-img",
+                                   pull_secret="sec", dry_run=True,
+                                   gpu_image="gpu-img")
+    for blank in ("", "   "):
+        with mock.patch.dict(os.environ, {"MSE_GPU_NODE": blank}):
+            spec = launcher.manifest("j", "mm", 1.0, 20,
+                                     gpu=True)["spec"]["template"]["spec"]
+        assert spec["nodeSelector"]["kubernetes.io/hostname"] == "gpu-node-a", (
+            f"MSE_GPU_NODE={blank!r} must fall back to the default node, not "
+            f"pin an empty hostname")

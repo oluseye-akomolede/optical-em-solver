@@ -770,6 +770,68 @@ def graded_meshing_enabled(environ=None) -> bool:
     return str(raw).strip().lower() not in GRADED_MESHING_OFF_VALUES
 
 
+#: The node the web app's GPU Jobs are pinned to (control-operator, 2026-11-18).
+#: gpu-node-b's A4000s were reallocated to ComfyUI, so the product moved to
+#: gpu-node-a. The owner's 2026-10-16 rule (worker1 belonged to hcm) is
+#: superseded by that reallocation.
+GPU_NODE_ENV = "MSE_GPU_NODE"
+
+#: The default GPU node: gpu-node-a's two RTX A4000s.
+DEFAULT_GPU_NODE = "gpu-node-a"
+
+
+def gpu_node(environ=None) -> str:
+    """Which node a GPU solve's pod is pinned to, from ``MSE_GPU_NODE``.
+
+    Read at the app's impure boundary and passed into ``build_job_manifest``,
+    which stays pure. The reallocation that moved the product off gpu-node-b
+    is an operator decision, not a code one: if the platform moves the cards
+    again, the Deployment changes one variable rather than a new image.
+
+    An empty or whitespace-only value falls back to the default rather than
+    pinning every GPU pod to a nameless node, where it would sit Pending and
+    look like a capacity problem instead of a misconfiguration.
+    """
+    if environ is None:
+        environ = os.environ
+    raw = str(environ.get(GPU_NODE_ENV, "")).strip()
+    return raw or DEFAULT_GPU_NODE
+
+
+#: The priority class a GPU solve's pod carries (2026-11-18). The cluster's
+#: ``mse-worker1-gpu-priority`` ValidatingAdmissionPolicy refuses any pod that
+#: requests ``nvidia.com/gpu`` unless it either names this class or is pinned
+#: off gpu-node-a. Pinning a GPU pod TO worker1 is exactly what the node
+#: setting does, so the class is not optional there: without it the Job is
+#: refused at admission with ``FailedCreate`` and no pod ever exists.
+GPU_PRIORITY_CLASS_ENV = "MSE_GPU_PRIORITY_CLASS"
+
+#: The admission policy's required class. It is the LOWEST class in the
+#: cluster (value -100, ``preemptionPolicy: Never``), so carrying it means an
+#: owner's solve yields to anything platform needs on worker1 -- it never
+#: preempts anything itself. Harmless on a node without the policy.
+DEFAULT_GPU_PRIORITY_CLASS = "mse-hlst-low"
+
+
+def gpu_priority_class(environ=None) -> str:
+    """Which priority class a GPU solve's pod carries, from its own variable.
+
+    Same shape as ``gpu_node``: read at the app's impure boundary, passed into
+    ``build_job_manifest``, and a blank value falls back to the default rather
+    than emitting ``priorityClassName: ""``. A blank class would not be a
+    harmless omission -- the admission policy checks the string, so an empty
+    one is refused exactly like an absent one, and only after a deploy.
+
+    This is a setting rather than a constant because the class name belongs to
+    the cluster's policy, not to this app: if platform renames it, the
+    Deployment changes a variable instead of needing a new image.
+    """
+    if environ is None:
+        environ = os.environ
+    raw = str(environ.get(GPU_PRIORITY_CLASS_ENV, "")).strip()
+    return raw or DEFAULT_GPU_PRIORITY_CLASS
+
+
 def graded_region_plan(parts, materials, edge_m: float, units: str,
                        n_wall: float | None = None) -> dict:
     """:func:`region_plan` with the GRADED keys laid over it.

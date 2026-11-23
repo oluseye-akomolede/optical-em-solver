@@ -83,7 +83,8 @@ def build_job_manifest(job_id, units: str, n_index: float, n_modes: int,
                        gpu: bool = False,
                        kind: str | None = None,
                        gpu_product: str = "NVIDIA-RTX-A4000",
-                       gpu_node: str = "gpu-node-b"):
+                       gpu_node: str = COMMON.DEFAULT_GPU_NODE,
+                       gpu_priority_class: str = COMMON.DEFAULT_GPU_PRIORITY_CLASS):
     """Return the ``batch/v1`` Job manifest that solves one upload.
 
     Pure: no environment lookups, no cluster calls, no time.
@@ -233,10 +234,25 @@ def build_job_manifest(job_id, units: str, n_index: float, n_modes: int,
         # Pin the card rather than "any GPU": the quota counts GPUs, but a node
         # could carry a different model, and the manifest's memory price is the
         # A4000's. The selector names the product, not the node, so a relabelled
-        # node cannot silently match. The node is pinned too (owner, 2026-10-16):
-        # gpu-node-a's two A4000s belong to the hcm team; ours is gpu-node-b.
+        # node cannot silently match. The node is pinned too, but WHICH node is
+        # the operator's call, not this module's (control-operator, 2026-11-18):
+        # gpu-node-b's A4000s went to ComfyUI, so the product moved to
+        # gpu-node-a. That supersedes the owner's 2026-10-16 pin to worker2,
+        # and it is why the node arrives as an argument: a reallocation should
+        # cost a Deployment variable change, not a rebuild.
         pod_spec["nodeSelector"] = {"kubernetes.io/hostname": gpu_node,
                                     "nvidia.com/gpu.product": gpu_product}
+        # The cluster's `mse-worker1-gpu-priority` admission policy refuses any
+        # pod that requests nvidia.com/gpu unless it names this class OR is
+        # pinned off gpu-node-a. Since the selector above pins TO worker1,
+        # omitting the class makes the Job fail admission with FailedCreate:
+        # no pod, no log line, and it still occupies the app's one job slot.
+        # Applied to every GPU pod rather than only worker1 ones -- the class
+        # is the cluster's lowest and `preemptionPolicy: Never`, so on another
+        # node it is inert, and branching on the node name would be a second
+        # copy of the policy's rule, which is the drift this setting avoids.
+        if gpu_priority_class:
+            pod_spec["priorityClassName"] = gpu_priority_class
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -327,6 +343,10 @@ class K8sJobLauncher:
             # pure: this is the app's own setting, the one ``estimate_tets``
             # priced the upload with.
             graded_meshing=COMMON.graded_meshing_enabled(),
+            # Which node is the operator's setting, read here for the same
+            # reason: ``build_job_manifest`` stays pure.
+            gpu_node=COMMON.gpu_node(),
+            gpu_priority_class=COMMON.gpu_priority_class(),
             gpu=gpu,
         )
 
@@ -595,7 +615,15 @@ def _failed_reason(job, pods=None) -> str | None:
     # is what every failure under ``backoffLimit: 0`` gets, while ``OOMKilled``
     # tells the owner what to actually change. This is the case the owner most
     # needs named, which is why it is allowed to overwrite the condition.
-    for reason in ("OOMKilled", "Error"):
+    #
+    # ``Evicted`` is here for preemption and node pressure (2026-11-18). Now
+    # that GPU solves carry the cluster's lowest priority class, platform work
+    # can take the card out from under one, and the pod is then Evicted. Left
+    # out, that arrives as ``BackoffLimitExceeded`` and the owner is told to
+    # "try a simpler object" -- advice for a problem they do not have, about an
+    # object that was fine. The cause in the pod's message is deliberately not
+    # parsed: it is free text, and the reason alone is enough to name the fix.
+    for reason in ("OOMKilled", "Evicted", "Error"):
         if _pods_have_reason(pods or [], reason):
             return reason
     return own if own is not None else None
@@ -700,6 +728,16 @@ FAILURE_MESSAGES = {
         "The solver ran out of memory on its machine. This is a limit of the "
         "hardware, not necessarily anything wrong with the object -- retry, or "
         "ask for fewer modes."
+    ),
+    # An evicted pod is not the owner's fault and not a property of the
+    # object. The GPU solve runs at the cluster's lowest priority by design,
+    # so other work can reclaim the card. Saying "try a simpler object" here
+    # would send the owner to redo work that is already correct, so the text
+    # says what happened and offers the retry that is actually the fix.
+    "Evicted": (
+        "The solver's graphics card was needed for other work, so this run "
+        "was stopped before it finished. Nothing is wrong with your object -- "
+        "retry and it will run when the card is free."
     ),
 }
 

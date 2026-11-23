@@ -30,7 +30,7 @@ spec:
         - name: mse-harbor-pull
       initContainers:
         - name: schema
-          image: registry.example/mode-search-engine/mse-web:28997f1
+          image: registry.example/mode-search-engine/mse-web:2a9475a
           command: ["python", "-c"]
           args:
             - |
@@ -48,7 +48,7 @@ spec:
                 name: mse-db
       containers:
         - name: web
-          image: registry.example/mode-search-engine/mse-web:28997f1
+          image: registry.example/mode-search-engine/mse-web:2a9475a
           # gunicorn, not the Flask dev server. EXACTLY ONE worker: the tick
           # thread that launches solver Jobs runs in-process, and two workers
           # would race for the namespace's single Job slot. --threads gives the
@@ -60,7 +60,7 @@ spec:
               containerPort: 5000
           env:
             - name: MSE_SOLVER_IMAGE
-              value: registry.example/mode-search-engine/mse-maxwell-solver:1cca12b
+              value: registry.example/mode-search-engine/mse-maxwell-solver:a24e9f7
             # The CUDA-stack image for cluster GPU solves. SEPARATE from
             # MSE_SOLVER_IMAGE on purpose: that one is python:3.12-slim with no
             # CUDA, so a GPU job launched on it dies at backend selection after
@@ -76,7 +76,22 @@ spec:
             # (tests/test_deploy_artifacts.py) enforces that, because the
             # runtime check will not catch it.
             - name: MSE_SOLVER_GPU_IMAGE
-              value: registry.example/mode-search-engine/mse-maxwell-solver-gpu:28997f1
+              value: registry.example/mode-search-engine/mse-maxwell-solver-gpu:95914e9
+            # Which node the product's A4000s are on. An operator setting, not a
+            # build-time constant (control-operator, 2026-11-18): worker2's cards
+            # went to ComfyUI, so the product moved to worker1's two RTX A4000s.
+            # Stated explicitly rather than left to the code's default, so the
+            # live setting is readable from the cluster during an incident.
+            - name: MSE_GPU_NODE
+              value: gpu-node-a
+            # The cluster's `mse-worker1-gpu-priority` admission policy refuses
+            # a GPU pod pinned to worker1 unless it names this class. The class
+            # is the cluster's lowest (preemptionPolicy: Never), so platform
+            # work can reclaim the card mid-solve and the owner's run is
+            # stopped -- hence the preemption message. Stated explicitly, like
+            # the node, so the live setting is readable during an incident.
+            - name: MSE_GPU_PRIORITY_CLASS
+              value: mse-hlst-low
             - name: MSE_PULL_SECRET
               value: mse-harbor-pull
             - name: MSE_BUCKET

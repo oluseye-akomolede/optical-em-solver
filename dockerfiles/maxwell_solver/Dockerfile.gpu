@@ -74,6 +74,38 @@ COPY dockerfiles/maxwell_solver/requirements-gpu.txt /opt/app/requirements-gpu.t
 RUN pip install --no-cache-dir -r /opt/app/requirements.txt \
     && pip install --no-cache-dir -r /opt/app/requirements-gpu.txt
 
+# torch, for the DATASET generator that runs in THIS image. The HLST pilot
+# drives the FDTD sims on the GPU, so it belongs here rather than in the CPU
+# image -- but its kept-pair gate deliberately reuses the TRAINER'S OWN filter
+# (hlst_pool_count), whose module imports torch at top level. Every test suite
+# ran in the train image, which has torch, so nothing caught it: the 1k sample
+# died at seed 0 on `ModuleNotFoundError: No module named 'torch'` after the
+# pod came up clean.
+#
+# The alternative -- making the gate's filter path torch-free -- was rejected
+# because it cannot be done "without forking the trainer's math": the gate's
+# frame_rms calls hlst_latent.normalize_fields (a torch.nn module) and its CLI
+# path calls hlst_train.pairs_of / _admitted_sources. A torch-free copy would
+# be a SECOND implementation of exactly the filter whose bit-identity to
+# build_batch the gate is justified by.
+#
+# SAME TWO-INDEX RULE as ./Dockerfile.train, and the same pin, so the dataset
+# generator and the trainer score fields with one torch rather than two:
+# `+cu126` exists only on the PyTorch index (hence the index URL), PyPI is an
+# EXTRA index because pytest is not served from there.
+#
+# WHAT THIS REPLACES, stated because ./Dockerfile.train records it happening:
+# torch 2.9.1+cu126 requires the CUDA 12.6.x user-space wheels, so pip moves
+# this image's transitive nvidia-* set from the 12.9.2.10 line that
+# nvmath/cupy/cuda-bindings resolved to. The base tag does not change. That is
+# a real risk to the solver, so it is not assumed safe: the probe below is the
+# SOLVER'S OWN and runs after this install, so a GPU image that can no longer
+# factorise fails the BUILD rather than the first Job.
+RUN pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cu126 \
+        --extra-index-url https://pypi.org/simple \
+        torch==2.9.1+cu126
+
 COPY dockerfiles/maxwell_solver/ /opt/app/
 
 # The worker's pc/td translation layer, copied UNCHANGED from worker/ so the
@@ -105,6 +137,28 @@ COPY worker/td_solve.py /opt/app/td_solve.py
 # still fails at BUILD time; only a real factorisation needs the card, and that
 # is the lead's bounded-Job smoke.
 RUN python /opt/app/gpu_stack_probe.py
+
+# THE DATASET GATE'S OWN SMOKE, in THIS image, at build time.
+#
+# The probe above proves the SOLVER can run. It says nothing about the HLST
+# pilot, which is the other workload this image carries -- and that is the gap
+# that shipped: mse-maxwell-solver-gpu:a5c098d passed its probe and died on the
+# first dataset scene with `No module named 'torch'`.
+#
+# So this runs one REAL gated seed through hlst_pilot.run_seed (numpy backend,
+# tiny grid, no GPU needed), asserting the same call chain the 1k Job makes.
+# An import-only check would NOT have caught a5c098d's bug in a way that
+# survives review: torch imported fine; what was wrong was torch being absent
+# from the image entirely. That failure is a build failure now.
+#
+# pytest is installed here rather than in requirements-gpu.txt so it stays a
+# BUILD dependency: the runtime image's package list is the solver's, and a
+# test runner in it would misrepresent what the solver needs.
+COPY tests/test_hlst_gpu_image.py /opt/app/tests/test_hlst_gpu_image.py
+RUN pip install --no-cache-dir --index-url https://pypi.org/simple pytest \
+    && cd /opt/app \
+    && MSE_GPU_IMAGE=1 PYTHONPATH=/opt/app python -m pytest -q \
+        tests/test_hlst_gpu_image.py
 
 # Run unprivileged: the solver only reads storage and writes results. Same uid
 # as the CPU image so a PVC written by either is readable by the other.

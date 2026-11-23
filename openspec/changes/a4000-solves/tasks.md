@@ -322,3 +322,197 @@ about device scale. The image build and the A4000 smoke are the lead's (5.x).
 
 **Not in this section.** The image rebuild and push, the quota raise, and the
 smoke on a real A4000 pod: all the lead's (5.x). This seat commits and hands up.
+
+## 6. The GPU node is an operator setting, not a code constant
+
+Control-operator reallocated gpu-node-b's A4000s to ComfyUI (2026-11-18,
+row qitem-20261118133446-493361e0ddb806cd), which supersedes the owner's
+2026-10-16 pin of the product to worker2. The web app's cluster-gpu route
+hardcoded that node, so every owner upload would have gone `Pending` once both
+worker2 cards were taken -- the one failure mode where the product looks idle
+rather than broken.
+
+- [x] 6.1 `MSE_GPU_NODE_ENV`/`DEFAULT_GPU_NODE` and a `gpu_node(environ=...)`
+  accessor in `mse_common.py`, beside `graded_meshing_enabled` and following the
+  same shape: a module constant, an injectable environ, the default when unset.
+  An empty or whitespace value falls back to the default rather than pinning an
+  empty hostname, which would produce a pod `Pending` on a name matching
+  nothing -- indistinguishable from the capacity problem this change fixes.
+- [x] 6.2 `build_job_manifest`'s `gpu_node` default moves from the literal
+  `"gpu-node-b"` to `COMMON.DEFAULT_GPU_NODE`; the function stays pure. The
+  read happens in `K8sJobLauncher.manifest`, the impure boundary where
+  `graded_meshing_enabled()` is already read, so the two settings have one
+  reading style rather than two.
+- [x] 6.3 The `nvidia.com/gpu.product: NVIDIA-RTX-A4000` selector is unchanged
+  and kept on every GPU pod: moving the node is not a licence to schedule onto
+  whatever card is there.
+- [x] 6.4 Tests drive `K8sJobLauncher.manifest` -- the caller `app.py` uses --
+  not `build_job_manifest` alone, because the env reading is the thing being
+  pinned. A manifest-only test would stay green under a launcher that accepted
+  the variable and ignored it.
+- [x] 6.5 Spec delta: the node is operator-set via `MSE_GPU_NODE`, default
+  `gpu-node-a`, with the reallocation recorded and the blank-value fallback.
+- [x] 6.6 `manifests/mse/deployment.yaml` sets `MSE_GPU_NODE=gpu-node-a`
+  explicitly rather than relying on the code default, so the live setting is
+  readable from the cluster during an incident. No other manifest touched: the
+  bench manifests (paper1-a4000 etc.) are not product.
+
+**Mutants, per site.** Reverting `DEFAULT_GPU_NODE` to `"gpu-node-b"` fails
+`test_the_gpu_manifest_names_the_a4000_node_...` and
+`test_an_unset_or_blank_gpu_node_falls_back_to_worker1`; making the accessor
+discard the environment value fails only
+`test_the_gpu_node_comes_from_the_environment_...`. Each mutant kills its own
+test, so neither test stands in for the other.
+
+**What this does NOT prove.** The tests assert the manifest's `nodeSelector`
+through the launcher; they do not prove a pod schedules onto worker1, that the
+two cards there are actually free, or that an owner upload completes. Those are
+the lead's build-and-deploy steps (5.x).
+
+**Correction (2026-11-18):** an earlier version of this note called 13 web-suite
+failures "pre-existing". They were not a property of the code -- they were my
+running the web tests in the SOLVER image, which has neither `kubernetes` nor
+`flask` installed. Run in the web image's own environment the suite is **65
+passed, 1 skipped**. The lesson is the one already in memory: a test run in the
+wrong image reports the image's gaps as the code's defects. Baseline-vs-change
+comparisons do not rescue it, because both sides inherit the same wrong
+environment.
+
+## 7. The worker1 admission policy: priorityClassName `mse-hlst-low`
+
+### 7.1 Why the node move was rolled back
+- [x] The `MSE_GPU_NODE` deploy was rolled back: every GPU pod it created was
+  refused by `ValidatingAdmissionPolicy mse-worker1-gpu-priority`. The rule was
+  read from the live cluster with `-o jsonpath`, NOT from the row's summary. It
+  is a flat disjunction of three variables:
+
+  ```
+  allContainers     = object.spec.containers
+                      + (has(object.spec.initContainers)
+                         ? object.spec.initContainers : [])
+  wantsGpu          = allContainers.exists(c, has(c.resources) &&
+                        ((has(c.resources.limits) &&
+                          'nvidia.com/gpu' in c.resources.limits) ||
+                         (has(c.resources.requests) &&
+                          'nvidia.com/gpu' in c.resources.requests)))
+  lowClass          = has(object.spec.priorityClassName) &&
+                      object.spec.priorityClassName == 'mse-hlst-low'
+  pinnedOffWorker1  = (has(object.spec.nodeName) &&
+                       object.spec.nodeName != '' &&
+                       object.spec.nodeName != 'gpu-node-a')
+                    || ((!has(object.spec.nodeName) || object.spec.nodeName == '')
+                        && has(object.spec.nodeSelector)
+                        && 'kubernetes.io/hostname' in object.spec.nodeSelector
+                        && object.spec.nodeSelector['kubernetes.io/hostname']
+                           != 'gpu-node-a')
+
+  admit  =  !wantsGpu  ||  lowClass  ||  pinnedOffWorker1
+  ```
+
+  Three facts follow, and the first is the one an earlier draft of this note got
+  wrong: `lowClass` is satisfied BY THE CLASS ALONE. A GPU pod pinned to worker1
+  naming only the class is admitted through `lowClass`; a GPU pod pinned to
+  worker1 with a DIFFERENT class fails `lowClass` and fails `pinnedOffWorker1`
+  (the first arm does not match it is on worker1, and the second requires a
+  selector whose hostname is *not* worker1). So a worker1 GPU pod naming no
+  class, or the wrong one, is the refused case -- and the class is what rescues
+  it. Transcribing "worker1 implies the class" would have produced a test that
+  agreed with a wrong reading of the rule.
+
+- [x] `wantsGpu` looks at the GPU under `limits` OR `requests`, and walks
+  `initContainers` as well as `containers`. A manifest that requests a GPU in
+  `limits` with no `requests` entry is still a GPU pod; so is one whose only GPU
+  is in an init container.
+
+### 7.2 The setting
+- [x] `MSE_GPU_PRIORITY_CLASS` / `DEFAULT_GPU_PRIORITY_CLASS = "mse-hlst-low"`
+  in `mse_common.py`, with `gpu_priority_class(environ=None)` mirroring
+  `gpu_node()`. A BLANK value falls back to the default: an empty
+  `priorityClassName` is refused exactly as a missing one is, so blank must not
+  be passed through.
+- [x] `build_job_manifest(gpu_priority_class=...)` sets it on the pod spec; the
+  launcher reads the env at the boundary, as it does for the node.
+- [x] `manifests/mse/deployment.yaml` sets `MSE_GPU_PRIORITY_CLASS=mse-hlst-low`
+  beside `MSE_GPU_NODE`, so the live setting is readable during an incident.
+
+### 7.3 The test runs the POLICY, not a paraphrase of it
+- [x] Asserting `pod["priorityClassName"] == "mse-hlst-low"` would pass for a
+  manifest the cluster still refuses, and would keep passing if the policy
+  changed. `tests/test_gpu_admission_policy.py` transcribes the four CEL
+  variables above into Python and evaluates `admit` against the manifest
+  `K8sJobLauncher.manifest` produces, so the failure reads "this pod would be
+  refused by the cluster", not "a field differs".
+- [x] A guard-the-guard test evaluates the transcribed rule against a GPU pod
+  naming the class (admitted) and a GPU pod on worker1 naming a different class
+  (refused), so a rule that always returned True -- or always False -- could not
+  pass silently. This test exercises the TRANSCRIPTION, not the launcher, so it
+  survives the mutant that strips the class from the manifest. That is by design
+  and is not counted as evidence the manifest is right.
+- [x] The transcription covers `wantsGpu` reading the GPU from `limits` OR
+  `requests`, and walking `initContainers`, because a manifest that trips the
+  policy through either route is refused exactly the same way.
+
+**Mutants, per site.** Removing the class from the pod spec fails 6 tests
+including `test_the_launcher_manifest_passes_the_worker1_policy`; making the
+accessor ignore the environment fails only
+`test_the_priority_class_comes_from_the_environment`. The guard-the-guard test
+survives the first mutant by design -- it tests the transcribed rule, not the
+manifest -- so it is not evidence the manifest is right, and is not counted as
+such.
+
+**The mutant survived my first version, and that is the finding.** The first
+`test_gpu_admission_policy.py` opened with `import jobs as JOBS` -- a flat
+import. With `/overlay` and `/overlay/web` both on `PYTHONPATH` that resolved to
+a stray copy of `web/jobs.py` sitting in `dockerfiles/maxwell_solver/`, which an
+earlier `cp` had left there, and NOT to the file under test. Stripping the
+priority class from `web/jobs.py` left all 11 tests green. The tests were
+asserting on the solver's `jobs` module, which has no priority-class support at
+all; they could not have failed no matter what the launcher did.
+
+Fixed by deleting the stray copy and adding `sys.path.insert(0, ROOT/"web")` as
+the existing web tests do. The same mutant then fails 6 tests.
+
+The guard against a repeat is subtle, and my first attempt at it was wrong. I
+added `assert JOBS.__file__.endswith("web/jobs.py")` and then tried to prove it
+could fail by planting a shadowing copy with the solver dir first on
+`PYTHONPATH` -- and it passed, because `sys.path.insert(0, ...)` puts `web`
+unconditionally ahead of every `PYTHONPATH` entry. **That assertion can never
+fail.** It reads as a guard and bites nothing, which is worse than no guard.
+Replaced with `assert callable(getattr(JOBS, "K8sJobLauncher", None))`, which
+is falsifiable: it fails if `import jobs` resolves to any module that is not
+`web/jobs.py`, and it was proved to fail by planting a decoy `web/jobs.py`
+without that name. The `sys.path.insert` prevents the defect; the attribute
+check detects it if the insert is ever removed.
+
+Two near-misses on the same error: the preemption mutant was first run against
+the policy file (the tests live in `test_preemption_message.py`), and a `sed`
+aimed at the VM ran locally and stripped my working-tree `web/jobs.py` (restored
+from git; no commit was made from the corrupted file). Both were caught only
+because the mutant was expected to fail and did not.
+
+### 7.4 Preemption: the message, and what is NOT built
+- [x] A preempted GPU solve is EVICTED (`status.reason == "Evicted"`, not
+  `"OOMKilled"` or `"Error"`). `_failed_reason` checked only those two, so a
+  preemption fell through to `BackoffLimitExceeded` and the owner was told to
+  "try a simpler object" -- advice that cannot help, because the object was
+  never the problem.
+- [x] `"Evicted"` is now in that list and carries its own message: the solve was
+  stopped because the machine was reclaimed, retrying is the answer, and the
+  object need not be changed. `"Preempted"` is accepted too: the eviction
+  reason is what Kubernetes sets for a pod killed by the kubelet's preemption
+  handling, but asserting only the string I have seen would fail on the other.
+- [x] **NOT built: automatic requeue.** `reroute_to_cluster` is guarded
+  `WHERE target = 'jetson'`; a preempted GPU solve already has
+  `target='cluster-gpu'`, so reusing it would return False and do nothing. There
+  is no same-target requeue primitive, and adding one is a new queue-state
+  transition -- a design decision for the lead, not a manifest fix. The message
+  is the honest scope here: it tells the owner to retry and why.
+
+### 7.5 What this still does not prove
+- [x] The tests evaluate the policy's rule as transcribed. They do NOT submit to
+  the API server. `kubectl apply --dry-run=server` against a real GPU Job is the
+  next-cheapest proof and is the lead's step; a completed owner solve on
+  worker1 is the real one.
+- [x] Nothing here establishes that worker1's two cards are free at solve time,
+  or that the priority class is actually admitted for the web app's service
+  account rather than merely referenced by the pod.
