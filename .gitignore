@@ -10,6 +10,9 @@ venv/
 
 # Local scratch
 *.log
+# Scratch trees (mutant copies, probe scripts) must never be committed: a stale
+# fno_train.py copy in .scratch/ could be mistaken for the real trainer.
+.scratch/
 
 # OpenRig seat projections (generated per seat; never commit)
 CLAUDE.md
